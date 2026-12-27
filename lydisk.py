@@ -1973,9 +1973,20 @@ class MainWindow(QMainWindow):
 
     # ----- трей
 
+    TRAY_RETRY_INTERVAL_MS = 2000
+    TRAY_RETRY_ATTEMPTS = 30  # ~минута на то, пока оболочка зарегистрирует трей
+    TRAY_GRACE_MS = 10_000    # при --hidden: столько ждём трей до показа окна
+
     def _build_tray(self):
         self.tray = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
+            # На входе в систему (автозапуск) трей может быть ещё не готов:
+            # ждём его появления, а не отказываемся от него навсегда
+            self._tray_attempts = 0
+            self._tray_timer = QTimer(self)
+            self._tray_timer.setInterval(self.TRAY_RETRY_INTERVAL_MS)
+            self._tray_timer.timeout.connect(self._retry_tray)
+            self._tray_timer.start()
             return
         self.tray = QSystemTrayIcon(make_status_icon("#8a8a8a"), self)
         menu = QMenu()
@@ -1994,6 +2005,17 @@ class MainWindow(QMainWindow):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
+
+    def _retry_tray(self):
+        self._tray_attempts += 1
+        if self.tray or self._tray_attempts > self.TRAY_RETRY_ATTEMPTS:
+            self._tray_timer.stop()
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self._tray_timer.stop()
+        self._build_tray()
+        QApplication.instance().setQuitOnLastWindowClosed(False)
 
     def _tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -2450,8 +2472,18 @@ def main():
     window = MainWindow()
     if window.tray:
         app.setQuitOnLastWindowClosed(False)
-    if "--hidden" not in sys.argv or not window.tray:
+    if "--hidden" not in sys.argv:
         window.show()
+    elif not window.tray:
+        # --hidden, но трей ещё не готов (гонка при входе в систему):
+        # короткое время ждём его появления и остаёмся скрытыми; если
+        # система без трея — показываем окно через TRAY_GRACE_MS, чтобы
+        # приложение не «пропало». Повторы продолжаются до
+        # TRAY_RETRY_ATTEMPTS: запоздалый трей всё равно создаст иконку.
+        QTimer.singleShot(
+            MainWindow.TRAY_GRACE_MS,
+            lambda: window.tray is None and window.show(),
+        )
 
     return app.exec()
 
